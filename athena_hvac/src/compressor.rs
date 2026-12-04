@@ -1,6 +1,6 @@
 use esp_hal::gpio::{Input, InputConfig, InputPin, Level, Output, OutputConfig, OutputPin, Pull};
 
-use crate::state::HVACState;
+use athena_hvac_logic::state::HVACState;
 
 /// A/C compressor clutch relay and its pressure-switch interlock.
 pub struct Compressor<'d> {

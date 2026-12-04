@@ -5,9 +5,6 @@
 //!    throws away spikes (glow plugs, alternator, relays switching) that an
 //!    average would smear in.
 //! 2. `Ema`: a running average across ticks, smoothing the slower wander.
-//!
-//! Dials then go through `Deadband` so the value only changes when the dial
-//! is actually moved.
 
 /// Middle value of the samples. Sorts in place.
 pub fn median(samples: &mut [u16]) -> u16 {
@@ -45,29 +42,24 @@ impl<const SHIFT: u32> Default for Ema<SHIFT> {
     }
 }
 
-/// Holds an integer output steady until the input moves clearly past it.
-///
-/// The input is in hundredths of an output step. The output only changes once
-/// the input is more than `margin` hundredths from the current output, so a
-/// dial sitting between 21 and 22 doesn't flicker between them.
-pub struct Deadband {
-    out: Option<i32>,
-    margin: i32,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Deadband {
-    /// `margin` in hundredths of a step; 60 means 0.6 of a step.
-    pub const fn new(margin: i32) -> Self {
-        Self { out: None, margin }
+    #[test]
+    fn median_rejects_a_spike() {
+        assert_eq!(median(&mut [1000, 1002, 3300, 998, 1001]), 1001);
     }
 
-    pub fn update(&mut self, x_hundredths: i32) -> i32 {
-        let rounded = (x_hundredths + 50).div_euclid(100);
-        let out = match self.out {
-            Some(out) if (x_hundredths - out * 100).abs() <= self.margin => out,
-            _ => rounded,
-        };
-        self.out = Some(out);
-        out
+    #[test]
+    fn ema_starts_at_first_reading_then_smooths() {
+        let mut ema = Ema::<3>::new();
+        assert_eq!(ema.update(1000), 1000);
+        // A step to 1800 moves 1/8 of the way per update.
+        assert_eq!(ema.update(1800), 1100);
+        for _ in 0..60 {
+            ema.update(1800);
+        }
+        assert!((1790..=1800).contains(&ema.update(1800)));
     }
 }

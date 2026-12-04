@@ -65,8 +65,12 @@ fn linker_be_nice() {
         std::process::exit(0);
     }
 
-    println!(
-        "cargo:rustc-link-arg=--error-handling-script={}",
-        std::env::current_exe().unwrap().display()
-    );
+    // Without our own path the linker just reports errors without the hints
+    // above, so carry on rather than fail the build.
+    if let Ok(exe) = std::env::current_exe() {
+        println!(
+            "cargo:rustc-link-arg=--error-handling-script={}",
+            exe.display()
+        );
+    }
 }

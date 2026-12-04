@@ -1,6 +1,6 @@
 use esp_hal::gpio::{Level, Output, OutputConfig, OutputPin};
 
-use crate::state::HVACState;
+use athena_hvac_logic::state::HVACState;
 
 /// Heater-core coolant "mono valve" (W123 Mercedes, 1985 300TD).
 ///
@@ -21,7 +21,7 @@ pub struct HeaterValve<'d> {
     tick: u32,
 }
 
-/// Valve cycle length in control-loop ticks (see the loop period in main.rs).
+/// Valve cycle length in control-loop ticks (`TICK_MS` in athena_hvac_logic).
 /// Too short wears the valve; too long makes the vent temperature swing.
 pub const PERIOD_TICKS: u32 = 20;
 

@@ -4,7 +4,7 @@
 use embedded_hal::delay::DelayNs;
 use embedded_hal::i2c::I2c;
 
-use crate::state::VentConfig;
+use athena_hvac_logic::state::VentConfig;
 
 /// Default PCA9685 address (all address jumpers open).
 pub const PCA9685_ADDR: u8 = 0x40;
@@ -77,6 +77,11 @@ pub struct Flaps<I> {
 impl<I: I2c> Flaps<I> {
     pub fn new(i2c: I, cals: FlapCals) -> Self {
         Self { i2c, cals, ready: false, warned: false }
+    }
+
+    /// True while the PCA9685 isn't responding (flaps not moving).
+    pub fn faulted(&self) -> bool {
+        !self.ready
     }
 
     /// Call once per control-loop tick.

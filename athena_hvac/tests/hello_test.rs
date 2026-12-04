@@ -5,6 +5,8 @@
 #![no_std]
 #![no_main]
 
+use defmt_rtt as _;
+
 esp_bootloader_esp_idf::esp_app_desc!();
 
 #[cfg(test)]
@@ -16,8 +18,6 @@ mod tests {
     #[init]
     fn init() {
         let _ = esp_hal::init(esp_hal::Config::default());
-
-        rtt_target::rtt_init_defmt!();
     }
 
     #[test]

@@ -1,3 +1,9 @@
+[workspace]
+# The firmware is the root package; the logic crate holds everything that can
+# be tested on the host.
+members = ["athena_hvac_logic"]
+resolver = "3"
+
 [package]
 edition      = "2024"
 name         = "athena_hvac"
@@ -12,6 +18,12 @@ test = false
 [lib]
 test = false
 
+# On-target tests (embedded-test, run with `cargo test` and a board attached).
+# Host tests for the control logic live in athena_hvac_logic; see the README.
+[[test]]
+name    = "hello_test"
+harness = false
+
 [dependencies]
 esp-hal = { version = "~1.0", features = ["defmt", "esp32c6", "unstable"] }
 defmt = "1.0.1"
@@ -21,8 +33,10 @@ defmt-rtt = "0.4"
 smart-leds = "0.4.0"
 nb = "1.1.0"
 embedded-hal = "1.0.0"
-embedded-hal-bus = { version = "0.3.0", default-features = false }
-esp-backtrace = { version = "0.15", features = ["esp32c6", "defmt", "panic-handler"] }
+embedded-can = "0.4.1"
+athena_hvac_logic = { path = "athena_hvac_logic" }
+# custom-pre-backtrace: src/reset_info.rs records the panic in RTC memory.
+esp-backtrace = { version = "0.15", features = ["esp32c6", "defmt", "panic-handler", "custom-pre-backtrace"] }
 
 [dev-dependencies]
 embedded-test = { version = "0.7.0", features = ["defmt"] }

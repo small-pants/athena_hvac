@@ -1,0 +1,10 @@
+[package]
+edition      = "2024"
+name         = "athena_hvac_logic"
+rust-version = "1.88"
+version      = "0.1.0"
+description  = "Hardware-free HVAC control logic and CAN message handling, testable on the host"
+
+# No esp-hal or defmt here: everything in this crate must build and test on
+# the host. See the README for the test command.
+[dependencies]
