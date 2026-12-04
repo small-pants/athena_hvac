@@ -1,42 +1,45 @@
-use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcChannel, AdcConfig, AdcPin, Attenuation};
+use esp_hal::analog::adc::{
+    Adc, AdcCalCurve, AdcCalScheme, AdcChannel, AdcConfig, AdcPin, Attenuation,
+};
 use esp_hal::gpio::AnalogPin;
 use esp_hal::peripherals::ADC1;
 
+use crate::filter::{Ema, median};
 use crate::state::HVACState;
 
 type CalPin<'d, P> = AdcPin<P, ADC1<'d>, AdcCalCurve<ADC1<'d>>>;
 
-pub struct Sensors<'d, CabinPin, EvapPin, TempDialPin, BlowerDialPin, CoolantPin>
+/// Samples taken per channel per tick; the median is kept.
+const SAMPLES: usize = 5;
+
+/// Temperature sensors on the ESP32's own ADC. (The dials are on the ADS1115;
+/// see `dials.rs`.)
+pub struct Sensors<'d, CabinPin, EvapPin, CoolantPin>
 where
     CabinPin: AdcChannel + AnalogPin,
     EvapPin: AdcChannel + AnalogPin,
-    TempDialPin: AdcChannel + AnalogPin,
-    BlowerDialPin: AdcChannel + AnalogPin,
     CoolantPin: AdcChannel + AnalogPin,
 {
     adc: Adc<'d, ADC1<'d>, esp_hal::Blocking>,
     cabin_pin: CalPin<'d, CabinPin>,
     evap_pin: CalPin<'d, EvapPin>,
-    temp_dial_pin: CalPin<'d, TempDialPin>,
-    blower_dial_pin: CalPin<'d, BlowerDialPin>,
     coolant_pin: CalPin<'d, CoolantPin>,
+    // Temperatures change slowly, so a heavy average (1/8 per tick).
+    cabin_ema: Ema<3>,
+    evap_ema: Ema<3>,
+    coolant_ema: Ema<3>,
 }
 
-impl<'d, CabinPin, EvapPin, TempDialPin, BlowerDialPin, CoolantPin>
-    Sensors<'d, CabinPin, EvapPin, TempDialPin, BlowerDialPin, CoolantPin>
+impl<'d, CabinPin, EvapPin, CoolantPin> Sensors<'d, CabinPin, EvapPin, CoolantPin>
 where
     CabinPin: AdcChannel + AnalogPin,
     EvapPin: AdcChannel + AnalogPin,
-    TempDialPin: AdcChannel + AnalogPin,
-    BlowerDialPin: AdcChannel + AnalogPin,
     CoolantPin: AdcChannel + AnalogPin,
 {
     pub fn new(
         adc1: ADC1<'d>,
         cabin_pin: CabinPin,
         evap_pin: EvapPin,
-        temp_dial_pin: TempDialPin,
-        blower_dial_pin: BlowerDialPin,
         coolant_pin: CoolantPin,
     ) -> Self {
         let mut config = AdcConfig::new();
@@ -51,15 +54,6 @@ where
             evap_pin,
             Attenuation::_6dB,
         );
-        let temp_dial_pin = config.enable_pin_with_cal::<_, AdcCalCurve<_>>(
-            temp_dial_pin,
-            // Pots swing the full 0-3.3V rail; _11dB is needed to read it all.
-            Attenuation::_11dB,
-        );
-        let blower_dial_pin = config.enable_pin_with_cal::<_, AdcCalCurve<_>>(
-            blower_dial_pin,
-            Attenuation::_11dB,
-        );
         let coolant_pin = config.enable_pin_with_cal::<_, AdcCalCurve<_>>(
             coolant_pin,
             // Thermistor divider can sit anywhere in 0-3.3V.
@@ -72,33 +66,45 @@ where
             adc,
             cabin_pin,
             evap_pin,
-            temp_dial_pin,
-            blower_dial_pin,
             coolant_pin,
+            cabin_ema: Ema::new(),
+            evap_ema: Ema::new(),
+            coolant_ema: Ema::new(),
         }
     }
 
     pub fn update(&mut self, state: &mut HVACState) {
-        // AdcCalCurve returns millivolts directly
-        if let Ok(mv) = nb::block!(self.adc.read_oneshot(&mut self.cabin_pin)) {
-            state.cabin_temp = mv_to_celsius(mv);
+        // AdcCalCurve returns millivolts directly. A failed read keeps the
+        // previous value, except for coolant (below).
+        if let Some(mv) = read_median(&mut self.adc, &mut self.cabin_pin) {
+            state.cabin_temp = mv_to_celsius(self.cabin_ema.update(mv));
         }
-        if let Ok(mv) = nb::block!(self.adc.read_oneshot(&mut self.evap_pin)) {
-            state.output_temp = mv_to_celsius(mv);
+        if let Some(mv) = read_median(&mut self.adc, &mut self.evap_pin) {
+            state.output_temp = mv_to_celsius(self.evap_ema.update(mv));
         }
-        if let Ok(mv) = nb::block!(self.adc.read_oneshot(&mut self.temp_dial_pin)) {
-            // Map 0-3300mV to temperature setpoint range e.g. 16-30°C
-            state.set_point = map_range(mv, 0, 3300, 16, 30);
-        }
-        if let Ok(mv) = nb::block!(self.adc.read_oneshot(&mut self.blower_dial_pin)) {
-            // Map 0-3300mV to 0-255 blower duty
-            state.blower_duty = map_range(mv, 0, 3300, 0, 255) as u8;
-        }
-        // A failed read counts as a sensor fault (None), same as a broken wire.
-        state.coolant_temp = nb::block!(self.adc.read_oneshot(&mut self.coolant_pin))
-            .ok()
+        // A failed read counts as a sensor fault (None), same as a broken
+        // wire. A broken wire shows up after the average catches up, about a
+        // second.
+        state.coolant_temp = read_median(&mut self.adc, &mut self.coolant_pin)
+            .map(|mv| self.coolant_ema.update(mv))
             .and_then(coolant_mv_to_celsius);
     }
+}
+
+/// Take `SAMPLES` readings and return the median. None if any read fails.
+fn read_median<'d, P, CS>(
+    adc: &mut Adc<'d, ADC1<'d>, esp_hal::Blocking>,
+    pin: &mut AdcPin<P, ADC1<'d>, CS>,
+) -> Option<u16>
+where
+    P: AdcChannel,
+    CS: AdcCalScheme<ADC1<'d>>,
+{
+    let mut samples = [0u16; SAMPLES];
+    for sample in &mut samples {
+        *sample = nb::block!(adc.read_oneshot(pin)).ok()?;
+    }
+    Some(median(&mut samples))
 }
 
 /// Convert a TMP36 reading to Celsius (500mV offset, 10mV/°C)
@@ -159,15 +165,4 @@ fn coolant_mv_to_celsius(mv: u16) -> Option<i32> {
         }
     }
     Some(NTC_TABLE[NTC_TABLE.len() - 1].1)
-}
-
-fn map_range(
-    val: u16,
-    in_min: u16,
-    in_max: u16,
-    out_min: i32,
-    out_max: i32
-) -> i32 {
-    let val = val.clamp(in_min, in_max);
-    out_min + (val - in_min) as i32 * (out_max - out_min) / (in_max - in_min) as i32
 }

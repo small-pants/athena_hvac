@@ -1,3 +1,5 @@
+use crate::TICK_MS;
+
 pub enum HVACMode {
     Off,
     FanOnly,
@@ -18,10 +20,16 @@ pub struct HVACState {
     pub cabin_temp: i32,
     pub output_temp: i32,
     pub blower_duty: u8,
+    /// Blower dial position, 0-255. Used directly in Fan Only mode.
+    pub blower_dial: u8,
     /// How far the heater valve is open, 0 (no coolant) to 100 (full heat).
     pub heater_valve_pct: u8,
     pub compressor_on: bool,
     pub pressure_switch: bool,
+    /// Evaporator too cold; compressor held off until it warms back up.
+    pub evap_frozen: bool,
+    /// Control ticks since `compressor_on` last changed (saturating).
+    compressor_ticks: u32,
     /// Engine coolant temperature. None = sensor fault (open/short).
     pub coolant_temp: Option<i32>,
     /// True while the engine is too cold for the heater to help.
@@ -38,9 +46,12 @@ impl HVACState {
             cabin_temp: 20,
             output_temp: 20,
             blower_duty: 0,
+            blower_dial: 0,
             heater_valve_pct: 0,
             compressor_on: false,
             pressure_switch: false,
+            evap_frozen: false,
+            compressor_ticks: 0,
             coolant_temp: None,
             cold_lockout: false,
             aux_pump_on: false,
@@ -48,42 +59,45 @@ impl HVACState {
         }
     }
 
+    /// Call once per control tick (`TICK_MS`).
     pub fn update(&mut self) {
-        match self.mode {
+        // Each mode says whether it *wants* the compressor; whether it may
+        // actually run is decided below by `update_compressor`.
+        let wants_compressor = match self.mode {
             HVACMode::Off => {
                 self.blower_duty = 0;
                 // Fully open = valve de-energized, so it draws no current.
                 self.heater_valve_pct = 100;
-                self.compressor_on = false;
                 self.vents = VentConfig::off();
+                false
             }
 
             HVACMode::FanOnly => {
-                // TODO: set fan directly to dial setting
+                self.blower_duty = self.blower_dial;
                 self.heater_valve_pct = 0;
-                self.compressor_on = false;
                 self.vents = VentConfig::from_mode(&self.mode);
+                false
             }
 
             HVACMode::Auto => {
                 self.blower_duty = self.calculate_auto_blower();
                 self.heater_valve_pct = self.calculate_auto_valve();
-                self.compressor_on = self.should_run_compressor();
                 self.vents = VentConfig::from_mode(&self.mode);
+                true
             }
 
             HVACMode::MaxCool => {
                 self.blower_duty = 255;
                 self.heater_valve_pct = 0;
-                self.compressor_on = self.should_run_compressor();
                 self.vents = VentConfig::from_mode(&self.mode);
+                true
             }
 
             HVACMode::MaxHeat => {
                 self.blower_duty = 255;
                 self.heater_valve_pct = 100;
-                self.compressor_on = false;
                 self.vents = VentConfig::from_mode(&self.mode);
+                false
             }
 
             HVACMode::Defrost => {
@@ -91,10 +105,10 @@ impl HVACState {
                 // Full heat plus compressor: the A/C dries the air, the heater
                 // warms the glass.
                 self.heater_valve_pct = 100;
-                self.compressor_on = self.should_run_compressor();
                 self.vents = VentConfig::from_mode(&self.mode);
+                true
             }
-        }
+        };
 
         // Cold-engine lockout: when heat is wanted but the coolant is still
         // cold, keep the blower off so it doesn't blow cold air at people.
@@ -103,10 +117,65 @@ impl HVACState {
             self.blower_duty = 0;
         }
 
+        // Must come after everything that can change blower_duty.
+        self.update_compressor(wants_compressor);
+
         // The aux pump pushes coolant through the heater core whenever the
         // valve is allowed to pass any.
         self.aux_pump_on =
             !matches!(self.mode, HVACMode::Off) && self.heater_valve_pct > 0;
+    }
+
+    /// Decide whether the compressor runs this tick.
+    ///
+    /// Safety trips (no refrigerant pressure, evaporator icing, blower off)
+    /// stop it immediately. Everything else respects a minimum run time and a
+    /// minimum rest time so the clutch can't cycle rapidly.
+    fn update_compressor(&mut self, wanted: bool) {
+        // TODO: tune on the car. Factory clutch cycling is typically tens of
+        // seconds per cycle, so these only stop pathological chatter.
+        const MIN_ON_TICKS: u32 = 10_000 / TICK_MS;
+        const MIN_OFF_TICKS: u32 = 10_000 / TICK_MS;
+
+        self.update_evap_freeze();
+
+        // Never run without airflow: with the blower off the evaporator ices
+        // over.
+        let safe = self.pressure_switch && !self.evap_frozen && self.blower_duty > 0;
+
+        let was_on = self.compressor_on;
+        let now_on = if was_on {
+            // Turning off: immediately if unsafe, otherwise only after the
+            // minimum run time.
+            safe && (wanted || self.compressor_ticks < MIN_ON_TICKS)
+        } else {
+            // Turning on: only after the minimum rest time. This also covers
+            // a fluttering pressure switch, since each drop-out restarts the
+            // rest period.
+            wanted && safe && self.compressor_ticks >= MIN_OFF_TICKS
+        };
+
+        // The rest period counts from when it became safe again, not from
+        // when the compressor stopped.
+        if now_on != was_on || !safe {
+            self.compressor_ticks = 0;
+        } else {
+            self.compressor_ticks = self.compressor_ticks.saturating_add(1);
+        }
+        self.compressor_on = now_on;
+    }
+
+    fn update_evap_freeze(&mut self) {
+        // Off below 2°C, back on only once it's warmed to 5°C. The gap stops
+        // the compressor toggling on sensor noise around one threshold.
+        const FREEZE_BELOW: i32 = 2;
+        const THAWED_AT: i32 = 5;
+
+        self.evap_frozen = if self.evap_frozen {
+            self.output_temp < THAWED_AT
+        } else {
+            self.output_temp < FREEZE_BELOW
+        };
     }
 
     /// Modes where the blower is only useful once the heater is warm.
@@ -156,23 +225,6 @@ impl HVACState {
 
         let error = self.set_point - self.cabin_temp;
         (CENTER_PCT + error * GAIN_PCT_PER_DEG).clamp(0, 100) as u8
-    }
-
-    fn should_run_compressor(&self) -> bool {
-        // Protect compressor from running if evap is too cold (ice up)
-        const EVAP_FREEZE_THRESHOLD: f32 = 2.0;
-
-        // Protect from low pressure switch
-        if !self.pressure_switch {
-            return false;
-        }
-
-        // Prevent evaporator icing
-        if (self.output_temp as f32) < EVAP_FREEZE_THRESHOLD {
-            return false;
-        }
-
-        true
     }
 }
 
